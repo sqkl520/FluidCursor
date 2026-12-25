@@ -1,4 +1,4 @@
-#include "localization.h"
+﻿#include "localization.h"
 #include "settings_ui.h"
 
 #include <commctrl.h>
@@ -1718,7 +1718,7 @@ void SettingsUI::PaintCanvas(HDC hdc, int W, int H, const TextAudit& audit) {
             DrawRoundRect(g, bd, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, Sf(8.0f));
             const wchar_t* label = fc::i18n::Tr(L"Language");
             Gdiplus::SolidBrush tBr(languagePopupOpen_ || isHover ? pal.textPrimary : pal.textSecondary);
-            drawText(label, -1, &fBody, Gdiplus::RectF(x + Sf(8.0f), y, w - Sf(48.0f), h), &sfLeft, &tBr);
+            drawText(label, -1, &fBody, Gdiplus::RectF(x + Sf(12.0f), y, w - Sf(52.0f), h), &sfLeft, &tBr);
             Gdiplus::Pen arrow(languagePopupOpen_ ? pal.accent : pal.textSecondary, Sf(1.7f));
             arrow.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
             arrow.SetLineJoin(Gdiplus::LineJoinRound);
