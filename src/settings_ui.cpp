@@ -35,6 +35,17 @@ constexpr int kClientHDip = 640;
 // it must not widen the persistent navigation rail or move its divider.
 constexpr int kRailWDip   = 172;
 
+// Hover and Ctrl+wheel never authorize a value change or an edit commit.
+enum class WheelAction { Ignore, ScrollContent };
+constexpr WheelAction ResolveWheelAction(bool sliderDragging, bool inlineEditOpen, bool contentScrollable) {
+    if (sliderDragging || inlineEditOpen) return WheelAction::Ignore;
+    return contentScrollable ? WheelAction::ScrollContent : WheelAction::Ignore;
+}
+static_assert(ResolveWheelAction(false, false, false) == WheelAction::Ignore);
+static_assert(ResolveWheelAction(false, false, true) == WheelAction::ScrollContent);
+static_assert(ResolveWheelAction(true, false, true) == WheelAction::Ignore);
+static_assert(ResolveWheelAction(false, true, true) == WheelAction::Ignore);
+
 int ClientHeightForWorkArea(const RECT& work, UINT dpi, DWORD style, DWORD exStyle) {
     RECT frame{};
     AdjustWindowRectExForDpi(&frame, style, FALSE, exStyle, dpi);
@@ -3632,7 +3643,7 @@ void SettingsUI::NudgeSlider(int sliderId, int stepDelta) {
     const SliderSpec& spec = kSliderSpecs[sliderId];
     const ParamRange range = EffectiveRange(currentCfg_, sliderId);
     const float cur = GetSliderValue(currentCfg_, sliderId);
-    // Wheel / arrow nudge honors the FULL legal config range [minVal, maxVal] (never truncates e.g. 590ms -> 500ms!)
+    // Keyboard-only nudge honors the FULL legal config range [minVal, maxVal] (never truncates e.g. 590ms -> 500ms!)
     const float next = std::clamp(cur + static_cast<float>(stepDelta) * range.step, range.minVal, range.maxVal);
     if (std::abs(next - cur) <= 1e-4f) return;
     SetSliderValue(currentCfg_, sliderId, next);
@@ -3642,6 +3653,9 @@ void SettingsUI::NudgeSlider(int sliderId, int stepDelta) {
 LRESULT CALLBACK SettingsUI::StaticInlineEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* self = reinterpret_cast<SettingsUI*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    // Wheel input over the edit is never a commit gesture; do not let EDIT
+    // process or forward it to the parent settings window.
+    if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) return 0;
     if (msg == WM_GETDLGCODE) return DLGC_WANTALLKEYS;
     if (msg == WM_KEYDOWN) {
         if (wParam == VK_RETURN || wParam == VK_TAB) {
@@ -4026,7 +4040,6 @@ void SettingsUI::HandleClick(HitItem item) {
     case HitKind::NavTab:
         if (item.id >= 0 && item.id < PageCount && activeTab_ != item.id) {
             CommitSliderInlineEdit(true);
-            wheelAccum_ = 0;
             scrollRemainder_ = 0;
             activeTab_ = item.id;
             contentScrollY_ = 0;
@@ -5005,37 +5018,19 @@ LRESULT SettingsUI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSEWHEEL: {
         POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
         ScreenToClient(hwnd, &pt);
-        if (activeSliderId_ >= 0) return 0;
-        CommitSliderInlineEdit(true);
-        const int hitIdx = HitTestAt(pt.x, pt.y);
-        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        if (hitIdx >= 0 && hitItems_[hitIdx].kind == HitKind::Slider &&
-            (contentMaxScrollY_ == 0 || (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL))) {
-            if (wheelSliderId_ != hitItems_[hitIdx].id) {
-                wheelSliderId_ = hitItems_[hitIdx].id;
-                wheelAccum_ = 0;
-            }
-            wheelAccum_ += delta;
-            const int steps = wheelAccum_ / WHEEL_DELTA;
-            if (steps != 0) {
-                wheelAccum_ -= steps * WHEEL_DELTA;
-                NudgeSlider(hitItems_[static_cast<size_t>(hitIdx)].id, steps);
-            }
-            return 0;
-        }
-        if (contentMaxScrollY_ > 0 && pt.x >= S(kRailWDip)) {
-            wheelAccum_ = 0;
-            const int stepPx = std::max(16, S(36));
-            const int prevScroll = contentScrollY_;
-            scrollRemainder_ += delta * stepPx;
-            contentScrollY_ = std::clamp(contentScrollY_ - scrollRemainder_ / WHEEL_DELTA, 0, contentMaxScrollY_);
-            scrollRemainder_ %= WHEEL_DELTA;
-            if (contentScrollY_ != prevScroll) {
-                focusKind_ = HitKind::None;
-                RebuildLayout();
-                RequestRepaint();
-            }
-            return 0;
+        const bool contentScrollable = contentMaxScrollY_ > 0 && pt.x >= S(kRailWDip);
+        const auto action = ResolveWheelAction(activeSliderId_ >= 0, inlineEditHwnd_ != nullptr, contentScrollable);
+        if (action == WheelAction::Ignore) return 0;
+
+        const int stepPx = std::max(16, S(36));
+        const int prevScroll = contentScrollY_;
+        scrollRemainder_ += GET_WHEEL_DELTA_WPARAM(wParam) * stepPx;
+        contentScrollY_ = std::clamp(contentScrollY_ - scrollRemainder_ / WHEEL_DELTA, 0, contentMaxScrollY_);
+        scrollRemainder_ %= WHEEL_DELTA;
+        if (contentScrollY_ != prevScroll) {
+            focusKind_ = HitKind::None;
+            RebuildLayout();
+            RequestRepaint();
         }
         return 0;
     }
@@ -5172,7 +5167,6 @@ LRESULT SettingsUI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         history_.clear();
         activeSliderId_ = -1;
         sliderDirtyPending_ = false;
-        wheelAccum_ = 0;
         scrollRemainder_ = 0;
         hoverIndex_ = -1;
         previewHoverIndex_ = -1;

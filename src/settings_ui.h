@@ -186,8 +186,6 @@ private:
     int previewHoverIndex_ = -1;
     int activeSliderId_ = -1;
     bool sliderDirtyPending_ = false;
-    int wheelAccum_ = 0;
-    int wheelSliderId_ = -1;
     int scrollRemainder_ = 0;
     int pressedIndex_ = -1;
     HitKind focusKind_ = HitKind::None;

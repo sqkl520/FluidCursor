@@ -145,6 +145,88 @@ struct SettingsLayoutTest {
         panel.UndoChange();
         CHECK_UI(applied == before && panel.history_.empty());
 
+        // With no HWND, ScreenToClient leaves the injected client coordinates
+        // alone. Check actual scrolling as well as absence of config changes.
+        const int wheelSaves = saves, wheelPreviews = previews;
+        auto unchanged = [&](const AppConfig& cfg) {
+            return panel.currentCfg_ == cfg && panel.committedCfg_ == cfg &&
+                   panel.history_.empty() && saves == wheelSaves && previews == wheelPreviews;
+        };
+        auto wheel = [&](int x, int y, int keys = 0) {
+            panel.WndProc(nullptr, WM_MOUSEWHEEL, MAKEWPARAM(keys, -WHEEL_DELTA), MAKELPARAM(x, y));
+        };
+        // Exercise all enabled sliders, including skin offsets and shake zoom.
+        // System has no sliders, so use its switches with Caps Lock enabled.
+        struct WheelPage { int tab; bool scrollsAt640; bool skin = false; };
+        const WheelPage pages[] = {{0, false}, {0, false, true}, {1, false}, {2, true}, {3, false}, {4, true}};
+        for (const auto& row : pages) {
+            auto cfg = before;
+            if (row.skin) cfg.cursorStyle = CursorStyle::CustomSkin;
+            cfg.shakeToLocate = cfg.capsLockIndicator = true;
+            panel.currentCfg_ = panel.committedCfg_ = cfg;
+            panel.activeTab_ = row.tab;
+            for (int height : {640, 420}) {
+                panel.clientHDip_ = height;
+                panel.contentScrollY_ = 0;
+                panel.RebuildLayout();
+                const bool scrolls = row.scrollsAt640 || height == 420;
+                CHECK_UI((panel.contentMaxScrollY_ > 0) == scrolls);
+                const auto items = panel.hitItems_; // scrolling rebuilds the layout
+                int tested = 0;
+                for (const auto& item : items) {
+                    if (item.kind != Kind::Slider && !(row.tab == 4 && item.kind == Kind::ToggleSwitch)) continue;
+                    if (!panel.IsItemEnabled(item)) continue;
+                    const int start = std::max(0, static_cast<int>(item.rect.bottom) - panel.S(height));
+                    const int x = (item.rect.left + item.rect.right) / 2;
+                    const int y = (item.rect.top + item.rect.bottom) / 2 - start;
+                    for (int keys : {0, MK_CONTROL}) {
+                        panel.contentScrollY_ = start;
+                        panel.RebuildLayout();
+                        const int hit = panel.HitTestAt(x, y);
+                        CHECK_UI(hit >= 0 && panel.hitItems_[hit].kind == item.kind && panel.hitItems_[hit].id == item.id);
+                        wheel(x, y, keys);
+                        CHECK_UI(unchanged(cfg) && panel.scrollRemainder_ == 0);
+                        CHECK_UI(panel.contentScrollY_ == std::min(start + panel.S(36), panel.contentMaxScrollY_));
+                        if (scrolls) CHECK_UI(panel.contentScrollY_ > start);
+                    }
+                    ++tested;
+                }
+                CHECK_UI(tested > 0);
+            }
+        }
+
+        panel.currentCfg_ = panel.committedCfg_ = before;
+        panel.activeTab_ = 0;
+        panel.clientHDip_ = 420;
+        panel.contentScrollY_ = 0;
+        panel.RebuildLayout();
+        const int sx = (size.rect.left + size.rect.right) / 2, sy = (size.rect.top + size.rect.bottom) / 2;
+        CHECK_UI(panel.contentMaxScrollY_ > 0);
+        panel.activeSliderId_ = size.id;
+        wheel(sx, sy, MK_CONTROL);
+        CHECK_UI(unchanged(before) && panel.contentScrollY_ == 0 && panel.activeSliderId_ == size.id);
+        panel.activeSliderId_ = -1;
+        panel.languagePopupOpen_ = true;
+        const int popupScroll = panel.languagePopupScroll_;
+        wheel(sx, sy);
+        CHECK_UI(unchanged(before) && panel.contentScrollY_ == 0 && panel.languagePopupOpen_ &&
+                 panel.languagePopupScroll_ == popupScroll);
+        panel.languagePopupOpen_ = false;
+        wheel(10, sy); // navigation rail
+        CHECK_UI(unchanged(before) && panel.contentScrollY_ == 0);
+
+        // Keyboard focus still permits arrow nudges, but not wheel nudges.
+        panel.clientHDip_ = 640;
+        panel.RebuildLayout();
+        for (size_t i = 0; i < panel.hitItems_.size() && panel.focusKind_ != Kind::Slider; ++i)
+            panel.MoveKeyboardFocus(1);
+        CHECK_UI(panel.focusKind_ == Kind::Slider && panel.focusId_ == size.id);
+        for (int i = 0; i < 5; ++i) wheel(sx, sy);
+        CHECK_UI(unchanged(before) && panel.contentScrollY_ == 0);
+        CHECK_UI(panel.HandleFocusedKey(VK_RIGHT) && applied.arrowSize == before.arrowSize + 1 &&
+                 panel.history_.size() == 1 && saves == wheelSaves + 1);
+        panel.UndoChange();
+
         // A real EDIT child tests numeric commit/cancel without showing the panel.
         panel.hInstance_ = GetModuleHandleW(nullptr);
         panel.hwnd_ = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 740, 640,
@@ -158,15 +240,52 @@ struct SettingsLayoutTest {
             panel.CommitSliderInlineEdit(true);
             CHECK_UI(panel.currentCfg_ == before);
         }
-        panel.BeginSliderInlineEdit(size.id, badge);
-        SetWindowTextW(panel.inlineEditHwnd_, L"41");
-        SendMessageW(panel.inlineEditHwnd_, WM_KEYDOWN, VK_ESCAPE, 0);
-        CHECK_UI(panel.currentCfg_ == before && !panel.inlineEditHwnd_);
-        panel.BeginSliderInlineEdit(size.id, badge);
-        SetWindowTextW(panel.inlineEditHwnd_, L"  41 ");
-        SendMessageW(panel.inlineEditHwnd_, WM_KEYDOWN, VK_RETURN, 0);
-        CHECK_UI(applied.arrowSize == 41 && !panel.inlineEditHwnd_);
-        panel.UndoChange();
+        // Neither the EDIT child nor the settings window may consume a draft
+        // as a value, even on a scrollable page or at a scroll boundary.
+        for (int tab : {2, 0}) {
+            panel.activeTab_ = tab;
+            panel.RebuildLayout();
+            CHECK_UI((panel.contentMaxScrollY_ > 0) == (tab == 2));
+            const auto slider = find(Kind::Slider);
+            CHECK_UI(slider.kind == Kind::Slider && panel.IsItemEnabled(slider));
+            panel.focusKind_ = Kind::Slider;
+            panel.focusId_ = slider.id;
+            CHECK_UI(panel.HandleFocusedKey(VK_RETURN) && panel.inlineEditHwnd_);
+            const HWND edit = panel.inlineEditHwnd_, focus = GetFocus();
+            const auto draft = tab == 2 ? L"310" : L"  41 ";
+            SetWindowTextW(edit, draft);
+            SendMessageW(edit, EM_SETSEL, 1, 2);
+            const auto selection = SendMessageW(edit, EM_GETSEL, 0, 0);
+            const int priorSaves = saves, priorPreviews = previews;
+            POINT pt{(slider.rect.left + slider.rect.right) / 2, (slider.rect.top + slider.rect.bottom) / 2};
+            CHECK_UI(ClientToScreen(panel.hwnd_, &pt));
+            const auto pos = MAKELPARAM(pt.x, pt.y);
+            for (int delta : {WHEEL_DELTA, -1, -60, -WHEEL_DELTA}) {
+                const auto wp = MAKEWPARAM(delta == -60 ? MK_CONTROL : 0, delta);
+                for (bool child : {true, false}) {
+                    if (child) CHECK_UI(SendMessageW(edit, WM_MOUSEWHEEL, wp, pos) == 0);
+                    else CHECK_UI(panel.WndProc(panel.hwnd_, WM_MOUSEWHEEL, wp, pos) == 0);
+                    CHECK_UI(panel.inlineEditHwnd_ == edit && panel.editingSliderId_ == slider.id &&
+                             panel.focusKind_ == Kind::Slider && panel.focusId_ == slider.id && GetFocus() == focus);
+                    wchar_t text[32]{};
+                    GetWindowTextW(edit, text, 32);
+                    CHECK_UI(std::wstring_view(text) == draft && SendMessageW(edit, EM_GETSEL, 0, 0) == selection);
+                    CHECK_UI(panel.currentCfg_ == before && panel.committedCfg_ == before && panel.history_.empty() &&
+                             saves == priorSaves && previews == priorPreviews && panel.contentScrollY_ == 0 &&
+                             panel.scrollRemainder_ == 0);
+                }
+            }
+            if (tab == 2) {
+                SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
+                CHECK_UI(!panel.inlineEditHwnd_ && panel.currentCfg_ == before && panel.history_.empty() &&
+                         saves == priorSaves && previews == priorPreviews);
+            } else {
+                SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+                CHECK_UI(!panel.inlineEditHwnd_ && applied.arrowSize == 41 && panel.history_.size() == 1 &&
+                         saves == priorSaves + 1 && previews == priorPreviews);
+                panel.UndoChange();
+            }
+        }
 
         // A click outside the open language popup is consumed by the popup
         // branch; it must also clear the language button's focus ring in the
