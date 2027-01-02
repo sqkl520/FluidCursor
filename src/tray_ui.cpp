@@ -199,7 +199,9 @@ bool TrayUI::Initialize(HWND hostHwnd, bool visible) {
     wcsncpy_s(nid_.szTip, initTip.c_str(), _TRUNCATE);
 
     if (visible) {
-        added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+        NOTIFYICONDATAW data = nid_;
+        added_ = Notify(NIM_ADD, data);
+        everAdded_ = added_;
         return added_;
     }
     added_ = false;
@@ -209,22 +211,27 @@ bool TrayUI::Initialize(HWND hostHwnd, bool visible) {
 void TrayUI::SetVisible(bool visible, bool enabled, const AppConfig& cfg) {
     if (!hostHwnd_) return;
     if (visible && !added_) {
-        nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid_.hIcon = icon_;
-        added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+        // nid_ is the single complete registration template; a copy keeps it intact.
+        NOTIFYICONDATAW data = nid_;
+        added_ = Notify(NIM_ADD, data);
+        everAdded_ = everAdded_ || added_;
         if (added_) {
             UpdateTooltip(enabled, cfg);
         }
-    } else if (!visible && added_) {
-        Shell_NotifyIconW(NIM_DELETE, &nid_);
-        added_ = false;
+    } else if (!visible && (added_ || everAdded_)) {
+        // A failed rebuild can leave a stale entry behind, so an entry that once existed
+        // must still be deleted even when added_ is false.
+        NOTIFYICONDATAW data = nid_;
+        Notify(NIM_DELETE, data);
+        added_ = everAdded_ = false;
     }
 }
 
 void TrayUI::Shutdown() {
-    if (added_) {
-        Shell_NotifyIconW(NIM_DELETE, &nid_);
-        added_ = false;
+    if (added_ || everAdded_) {
+        NOTIFYICONDATAW data = nid_;
+        Notify(NIM_DELETE, data);
+        added_ = everAdded_ = false;
     }
     if (icon_) {
         DestroyIcon(icon_);
@@ -233,13 +240,60 @@ void TrayUI::Shutdown() {
     hostHwnd_ = nullptr;
 }
 
-void TrayUI::UpdateTooltip(bool enabled, const AppConfig& cfg) {
-    if (!added_) return;
+void TrayUI::RefreshTipText(bool enabled, const AppConfig& cfg) {
     std::wstring tip = std::wstring(L"FluidCursor v") + kAppVersionW + L" - ";
     tip += enabled ? cfg.FormatActivePresetLabel() : fc::i18n::Tr(L"Paused");
     wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
-    nid_.uFlags = NIF_TIP;
-    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+}
+
+void TrayUI::UpdateTooltip(bool enabled, const AppConfig& cfg) {
+    // Always refresh the stored tooltip, even while the icon is missing (added_ == false):
+    // that text is what the next re-registration publishes.
+    RefreshTipText(enabled, cfg);
+    if (!added_) return;
+    // Send from a local copy so the shared template nid_.uFlags never stays narrowed to
+    // NIF_TIP; the old code left the template in that fragile partial state.
+    NOTIFYICONDATAW local = nid_;
+    local.uFlags = NIF_TIP;
+    Notify(NIM_MODIFY, local);
+}
+
+bool TrayUI::Notify(DWORD message, NOTIFYICONDATAW& nid) {
+    if (notify_) return notify_(notifyCtx_, message, nid);
+    return Shell_NotifyIconW(message, &nid) != FALSE;
+}
+
+bool TrayUI::RecoverAfterTaskbarCreated(bool enabled, const AppConfig& cfg) {
+    // #119: after Explorer rebuilds the taskbar it drops our entry, and nothing re-sent it:
+    // ApplyLiveWindowPolicies only syncs the tray when hideTrayIcon/enabled/tip actually
+    // change, so the icon stayed missing for good. This is that missing refresh entry point.
+    // An icon the user disabled must never come back, and this path then touches no shell.
+    if (cfg.hideTrayIcon) return false;
+    if (!hostHwnd_ || !icon_) return false;
+    if (recovering_) return false;
+    struct ReentryReset {
+        bool& flag;
+        ~ReentryReset() { flag = false; }
+    } guard{ recovering_ };
+    recovering_ = true;
+
+    RefreshTipText(enabled, cfg);
+    NOTIFYICONDATAW data = nid_;
+
+    if (Notify(NIM_ADD, data)) {
+        added_ = everAdded_ = true;
+        return true;
+    }
+    // Explorer kept the old hWnd/uID pair, so it rejects the duplicate ADD and only a
+    // complete NIM_MODIFY re-publishes the icon.
+    if (Notify(NIM_MODIFY, data)) {
+        added_ = everAdded_ = true;
+        return true;
+    }
+    // Both failed: a later broadcast may still succeed, and everAdded_ keeps the entry
+    // eligible for deletion because Explorer may still hold it.
+    added_ = false;
+    return false;
 }
 
 void TrayUI::ShowContextMenu(

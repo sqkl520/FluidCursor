@@ -892,6 +892,11 @@ private:
         wc.lpszClassName = L"FluidCursorHostWindowClass";
         RegisterClassExW(&wc);
 
+        // Broadcast sent by Explorer whenever the taskbar is (re)created; registering it
+        // before the host window exists keeps the id stable for the window's lifetime.
+        // A 0 result means registration failed and must never match WM_NULL.
+        taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
+
         hostHwnd_ = CreateWindowExW(
             0,
             wc.lpszClassName,
@@ -1980,6 +1985,18 @@ private:
     }
 
     LRESULT HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        // Dynamic message id: it cannot live in the switch below, and the != 0 guard keeps
+        // a failed registration from swallowing WM_NULL.
+        if (taskbarCreatedMsg_ != 0 && msg == taskbarCreatedMsg_) {
+            AppConfig cfgCopy;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                cfgCopy = configMgr_->Get();
+            }
+            // Copy under the lock, call the shell outside it.
+            tray_.RecoverAfterTaskbarCreated(userEnabled_.load(std::memory_order_acquire), cfgCopy);
+            return 0;
+        }
         switch (msg) {
         case WM_INPUT:
             HandleRawInput(reinterpret_cast<HRAWINPUT>(lParam));
@@ -2784,6 +2801,7 @@ private:
 
     HINSTANCE hInstance_ = nullptr;
     HWND hostHwnd_ = nullptr;
+    UINT taskbarCreatedMsg_ = 0;
     HANDLE wakeEvent_ = nullptr;
     HANDLE stopEvent_ = nullptr;
     double qpcFreq_ = 1.0;

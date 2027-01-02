@@ -1,0 +1,377 @@
+// Regression test for #119: a taskbar rebuild must not lose the tray icon.
+//
+// The test drives the production TrayUI state machine through its narrow
+// SetNotifyForTest seam, so every assertion is about a real call sequence and a real state
+// transition. It never calls Shell_NotifyIconW, never broadcasts TaskbarCreated and never
+// puts an icon into the real tray: FakeShell keeps the (hWnd, uID) entry itself, exactly
+// like Explorer does, so a duplicate NIM_ADD is genuinely rejected.
+//
+// The pre-fix behaviour baseline lives in the independent verification report
+// (out\issue119\verify\baseline_metrics_phaseA.txt) and is deliberately not re-enacted here.
+
+#include "../src/localization.h"
+#include "../src/tray_ui.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void Check(int id, bool ok, const char* what) {
+    if (ok) {
+        ++g_pass;
+        std::printf("PASS %d: %s\n", id, what);
+    } else {
+        ++g_fail;
+        std::printf("FAIL %d: %s\n", id, what);
+    }
+}
+
+constexpr UINT kFullFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+
+// Identity only: this handle is never created as a window and never receives a message.
+HWND FakeHost() {
+    return reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001));
+}
+
+struct Call {
+    DWORD message = 0;
+    UINT uFlags = 0;
+    HWND hWnd = nullptr;
+    UINT uID = 0;
+    UINT uCallbackMessage = 0;
+    HICON hIcon = nullptr;
+    std::wstring tip;
+};
+
+// Records every call and models the shell-side entry table: an ADD for an already present
+// (hWnd, uID) fails, a MODIFY without that entry fails, a DELETE drops it.
+struct FakeShell {
+    std::vector<Call> calls;
+    bool occupied = false;      // an (hWnd, uID) entry exists on the shell side
+    bool forceAddFail = false;  // scripted failure injection
+    bool forceModifyFail = false;
+
+    bool Handle(DWORD message, NOTIFYICONDATAW& nid) {
+        Call call;
+        call.message = message;
+        call.uFlags = nid.uFlags;
+        call.hWnd = nid.hWnd;
+        call.uID = nid.uID;
+        call.uCallbackMessage = nid.uCallbackMessage;
+        call.hIcon = nid.hIcon;
+        call.tip = std::wstring(nid.szTip);
+        calls.push_back(std::move(call));
+
+        switch (message) {
+        case NIM_ADD:
+            if (forceAddFail || occupied) return false;
+            occupied = true;
+            return true;
+        case NIM_MODIFY:
+            return !forceModifyFail && occupied;
+        case NIM_DELETE:
+            occupied = false;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static bool Thunk(void* ctx, DWORD message, NOTIFYICONDATAW& nid) {
+        return static_cast<FakeShell*>(ctx)->Handle(message, nid);
+    }
+
+    size_t Count(DWORD message) const {
+        size_t n = 0;
+        for (const auto& call : calls) {
+            if (call.message == message) ++n;
+        }
+        return n;
+    }
+
+    const Call* Last() const { return calls.empty() ? nullptr : &calls.back(); }
+};
+
+// The exact string production builds, truncated the same way, so the comparison is literal.
+std::wstring ExpectedTip(bool enabled, const fc::AppConfig& cfg) {
+    std::wstring tip = std::wstring(L"FluidCursor v") + fc::kAppVersionW + L" - ";
+    tip += enabled ? cfg.FormatActivePresetLabel() : fc::i18n::Tr(L"Paused");
+    wchar_t buf[128]{};
+    wcsncpy_s(buf, tip.c_str(), _TRUNCATE);
+    return std::wstring(buf);
+}
+
+bool SameIdentity(const Call& a, const Call& b) {
+    return a.hWnd == b.hWnd && a.uID == b.uID &&
+           a.uCallbackMessage == b.uCallbackMessage && a.hIcon == b.hIcon;
+}
+
+} // namespace
+
+int main() {
+    const HWND host = FakeHost();
+
+    // ------------------------ T1 Explorer genuinely lost the entry -> recovery re-adds it
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+
+        Check(1, tray.Initialize(host, true) && tray.IsVisible() && shell.occupied,
+              "T1 initial registration puts the (hWnd,uID) entry into the shell");
+
+        shell.occupied = false;  // Explorer rebuilt its tray and dropped our entry
+        const size_t before = shell.calls.size();
+        const bool recovered = tray.RecoverAfterTaskbarCreated(true, cfg);
+
+        Check(2, recovered && tray.IsVisible() && shell.occupied,
+              "T1 real loss: recovery registers the icon again");
+        Check(3, shell.calls.size() == before + 1 && shell.calls.back().message == NIM_ADD,
+              "T1 real loss: recovery issues exactly one NIM_ADD and no MODIFY");
+        const Call& add = shell.calls.back();
+        Check(4, add.uFlags == kFullFlags && add.hWnd == host && add.uID == 1 &&
+                     add.uCallbackMessage == fc::WM_TRAY_ICON && add.hIcon == tray.Icon(),
+              "T1 recovery ADD carries the full identity (hWnd/uID/callback/icon/flags)");
+
+        tray.Shutdown();
+    }
+
+    // ------------------- T2 Explorer kept the stale entry -> complete MODIFY re-binds it
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+        cfg.hideTrayIcon = false;
+
+        tray.Initialize(host, true);
+        const Call first = shell.calls.front();
+        const size_t before = shell.calls.size();
+
+        const bool recovered = tray.RecoverAfterTaskbarCreated(false, cfg);
+        Check(5, recovered && tray.IsVisible() && shell.occupied,
+              "T2 stale entry: a rejected duplicate ADD still recovers the icon");
+        Check(6, shell.calls.size() == before + 2 &&
+                     shell.calls[before].message == NIM_ADD &&
+                     shell.calls[before + 1].message == NIM_MODIFY,
+              "T2 stale entry: the sequence is exactly ADD (rejected) then MODIFY");
+
+        const Call& modify = shell.calls[before + 1];
+        Check(7, SameIdentity(modify, first),
+              "T2 MODIFY keeps the hWnd/uID/callback/hIcon of the first registration");
+        Check(8, modify.uFlags == kFullFlags,
+              "T2 MODIFY carries the complete three flags");
+        Check(9, modify.tip == ExpectedTip(false, cfg),
+              "T2 MODIFY publishes the current tooltip");
+
+        tray.Shutdown();
+    }
+
+    // -------------------------------- T3 three consecutive broadcasts stay idempotent
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+
+        tray.Initialize(host, true);
+        const size_t before = shell.calls.size();
+
+        bool allOk = true;
+        for (int i = 0; i < 3; ++i) allOk = tray.RecoverAfterTaskbarCreated(true, cfg) && allOk;
+
+        Check(10, allOk && tray.IsVisible() && shell.occupied,
+              "T3 three consecutive broadcasts all recover with a consistent state");
+        Check(11, shell.calls.size() == before + 6,
+              "T3 exact call budget: two shell calls per broadcast");
+        bool pattern = true;
+        for (size_t i = before; i + 1 < shell.calls.size(); i += 2) {
+            pattern = pattern && shell.calls[i].message == NIM_ADD &&
+                      shell.calls[i + 1].message == NIM_MODIFY;
+        }
+        Check(12, pattern, "T3 each broadcast is ADD (rejected) then MODIFY");
+
+        tray.Shutdown();
+    }
+
+    // ------------------------------ T4 the user hid the icon: never resurrected
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+
+        fc::AppConfig hidden;
+        hidden.hideTrayIcon = true;
+
+        tray.Initialize(host, false);
+        Check(13, !tray.IsVisible() && shell.calls.empty(),
+              "T4 a hidden start registers nothing and calls nothing");
+        Check(14, !tray.RecoverAfterTaskbarCreated(true, hidden),
+              "T4 a broadcast never restores a user-hidden icon");
+        Check(15, shell.calls.empty() && !shell.occupied && !tray.IsVisible(),
+              "T4 the hidden recovery path makes zero shell calls");
+
+        fc::AppConfig shown;
+        shown.hideTrayIcon = false;
+        tray.SetVisible(true, true, shown);
+        Check(16, tray.IsVisible() && shell.occupied && shell.Count(NIM_ADD) == 1,
+              "T4 a later SetVisible(true) registers the icon normally");
+
+        tray.Shutdown();
+    }
+
+    // ------------------------------- T5 the tooltip never goes stale while the icon is gone
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+
+        tray.Initialize(host, true);
+        const std::wstring initTip = shell.calls.front().tip;
+
+        shell.occupied = false;             // the icon is missing during this period
+        tray.UpdateTooltip(false, cfg);     // newest tip must be kept even while missing
+
+        const bool recovered = tray.RecoverAfterTaskbarCreated(false, cfg);
+        const Call* add = shell.Last();
+        const std::wstring expected = ExpectedTip(false, cfg);
+
+        Check(17, recovered && add != nullptr && add->message == NIM_ADD,
+              "T5 recovery after a missing period re-adds the icon");
+        Check(18, add != nullptr && add->tip == expected,
+              "T5 the re-added icon publishes the latest paused tooltip");
+        Check(19, add != nullptr && add->tip != initTip &&
+                      add->tip.find(L"Double-click") == std::wstring::npos,
+              "T5 the published tooltip is not the stale initialization text");
+
+        tray.Shutdown();
+    }
+
+    // --------------------- T6 two broadcasts failing on both calls, then a plain ADD wins
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+
+        tray.Initialize(host, false);  // hidden start: the shell has no entry yet
+        shell.forceAddFail = true;
+        shell.forceModifyFail = true;
+
+        Check(20, !tray.RecoverAfterTaskbarCreated(true, cfg) && !tray.IsVisible(),
+              "T6 round 1: both calls fail, the icon stays unregistered");
+        Check(21, shell.calls.size() == 2 && shell.calls[0].message == NIM_ADD &&
+                      shell.calls[1].message == NIM_MODIFY,
+              "T6 round 1: ADD is tried first, then MODIFY");
+        Check(22, !tray.RecoverAfterTaskbarCreated(true, cfg) && !tray.IsVisible(),
+              "T6 round 2: still failing, the state stays retryable");
+
+        shell.forceAddFail = false;
+        shell.forceModifyFail = false;
+        Check(23, tray.RecoverAfterTaskbarCreated(true, cfg) && tray.IsVisible() && shell.occupied,
+              "T6 round 3: a later broadcast recovers with a plain ADD");
+        Check(24, shell.Last() != nullptr && shell.Last()->message == NIM_ADD &&
+                      shell.Last()->uFlags == kFullFlags,
+              "T6 round 3: the successful ADD is still complete");
+
+        tray.Shutdown();
+    }
+
+    // ------------- T6b a stale entry left by a failed rebuild must still be deleted
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+
+        tray.Initialize(host, true);
+        shell.forceAddFail = true;     // duplicate ADD rejected
+        shell.forceModifyFail = true;  // and the rebind fails too
+        tray.RecoverAfterTaskbarCreated(true, cfg);
+        tray.RecoverAfterTaskbarCreated(true, cfg);
+
+        Check(25, !tray.IsVisible() && shell.occupied,
+              "T6b after two failed rebuilds the app considers the icon unregistered");
+        tray.Shutdown();
+        Check(26, shell.Count(NIM_DELETE) == 1 && !shell.occupied,
+              "T6b Shutdown still deletes the stale entry left by the failed rebuild");
+    }
+
+    // ------------------------------------------- T7 nothing works before Initialize
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+
+        Check(27, !tray.RecoverAfterTaskbarCreated(true, cfg),
+              "T7 recovery before Initialize returns false");
+        tray.UpdateTooltip(true, cfg);
+        tray.SetVisible(true, true, cfg);
+        tray.SetVisible(false, true, cfg);
+        Check(28, shell.calls.empty() && !tray.IsVisible(),
+              "T7 tooltip/visibility/recovery before Initialize never reach the shell");
+    }
+
+    // ------------------------------------------- T8 nothing works after Shutdown
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+
+        tray.Initialize(host, true);
+        tray.Shutdown();
+        const size_t afterShutdown = shell.calls.size();
+        Check(29, shell.Count(NIM_DELETE) == 1 && afterShutdown == 2,
+              "T8 Shutdown deletes the registered icon exactly once");
+
+        Check(30, !tray.RecoverAfterTaskbarCreated(true, cfg),
+              "T8 recovery after Shutdown returns false");
+        tray.UpdateTooltip(true, cfg);
+        tray.SetVisible(true, true, cfg);
+        tray.SetVisible(false, true, cfg);
+        Check(31, shell.calls.size() == afterShutdown,
+              "T8 no shell call happens after Shutdown");
+        tray.Shutdown();
+        Check(32, shell.Count(NIM_DELETE) == 1,
+              "T8 a repeated Shutdown does not delete a second time");
+    }
+
+    // ------------------------------------------- T9 identity of every emitted call
+    {
+        FakeShell shell;
+        fc::TrayUI tray;
+        tray.SetNotifyForTest(FakeShell::Thunk, &shell);
+        fc::AppConfig cfg;
+
+        tray.Initialize(host, true);
+        tray.UpdateTooltip(false, cfg);
+        tray.RecoverAfterTaskbarCreated(false, cfg);
+
+        bool identity = !shell.calls.empty();
+        for (const auto& call : shell.calls) {
+            identity = identity && call.uCallbackMessage == fc::WM_TRAY_ICON &&
+                       call.uID == 1 && call.hWnd == host;
+        }
+        Check(33, identity,
+              "T9 every call keeps fc::WM_TRAY_ICON / uID=1 / the same host window");
+        Check(34, shell.Count(NIM_ADD) + shell.Count(NIM_MODIFY) + shell.Count(NIM_DELETE) ==
+                      shell.calls.size(),
+              "T9 only ADD/MODIFY/DELETE are ever sent");
+
+        tray.Shutdown();
+    }
+
+    std::printf("\n%d passed, %d failed (%d checks)\n", g_pass, g_fail, g_pass + g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

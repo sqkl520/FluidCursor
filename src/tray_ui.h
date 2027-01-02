@@ -85,6 +85,12 @@ public:
     UpdateState updateState = UpdateState::Idle;
 
     void UpdateTooltip(bool enabled, const AppConfig& cfg);
+
+    // Explorer broadcasts TaskbarCreated after the taskbar (re)starts. The icon entry is
+    // then either genuinely gone (NIM_ADD succeeds) or still present under our old
+    // hWnd/uID (NIM_ADD fails and a complete NIM_MODIFY re-binds it) (#119).
+    bool RecoverAfterTaskbarCreated(bool enabled, const AppConfig& cfg);
+
     HICON Icon() const { return icon_; }
     void ShowContextMenu(
         HWND hostHwnd,
@@ -96,13 +102,29 @@ public:
     static bool IsAutoStartEnabled();
     static bool SetAutoStartEnabled(bool enable);
 
+    // Narrow test seam: the headless regression drives this real state machine through a
+    // plain function pointer instead of the shell, so no virtual interface is needed.
+    using TrayNotifyFn = bool (*)(void* ctx, DWORD message, NOTIFYICONDATAW& nid);
+    void SetNotifyForTest(TrayNotifyFn fn, void* ctx) {
+        notify_ = fn;
+        notifyCtx_ = ctx;
+    }
+
 private:
     HICON CreateDynamicTrayIcon();
+    bool Notify(DWORD message, NOTIFYICONDATAW& nid);
+    void RefreshTipText(bool enabled, const AppConfig& cfg);
 
     NOTIFYICONDATAW nid_{};
     HWND hostHwnd_ = nullptr;
     HICON icon_ = nullptr;
     bool added_ = false;
+    // A failed rebuild can leave a stale entry on Explorer's side, so deletion must not
+    // key off added_ alone; everAdded_ records that an entry may still exist.
+    bool everAdded_ = false;
+    bool recovering_ = false;
+    TrayNotifyFn notify_ = nullptr;
+    void* notifyCtx_ = nullptr;
 };
 
 } // namespace fc
