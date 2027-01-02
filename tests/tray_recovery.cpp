@@ -172,7 +172,6 @@ int main() {
         cfg.hideTrayIcon = false;
 
         tray.Initialize(host, true);
-        const Call* first = shell.Front();
         const size_t before = shell.calls.size();
 
         const bool recovered = tray.RecoverAfterTaskbarCreated(false, cfg);
@@ -180,7 +179,11 @@ int main() {
               "T2 stale entry: a rejected duplicate ADD still recovers the icon");
         const Call* reAdd = shell.At(before);
         const Call* modify = shell.At(before + 1);
-        Check(6, shell.calls.size() == before + 2 && reAdd != nullptr && modify != nullptr &&
+        // Fetched after Recover: the two pushes above may have reallocated the vector, so a
+        // pointer captured before them would dangle.
+        const Call* first = shell.At(0);
+        Check(6, before != 0 && shell.calls.size() == before + 2 &&
+                     reAdd != nullptr && modify != nullptr &&
                      reAdd->message == NIM_ADD && modify->message == NIM_MODIFY,
               "T2 stale entry: the sequence is exactly ADD (rejected) then MODIFY");
 
@@ -255,8 +258,14 @@ int main() {
         fc::AppConfig cfg;
 
         tray.Initialize(host, true);
-        const Call* init = shell.Front();
-        const std::wstring initTip = init != nullptr ? init->tip : std::wstring();
+        // Copy the text and keep only a presence flag: Recover pushes into this same vector, so
+        // a pointer into it must not survive that call. The pointer stays inside this scope.
+        bool hadInit = false;
+        std::wstring initTip;
+        if (const Call* init = shell.Front()) {
+            hadInit = true;
+            initTip = init->tip;
+        }
 
         shell.occupied = false;             // the icon is missing during this period
         tray.UpdateTooltip(false, cfg);     // newest tip must be kept even while missing
@@ -269,7 +278,7 @@ int main() {
               "T5 recovery after a missing period re-adds the icon");
         Check(18, add != nullptr && add->tip == expected,
               "T5 the re-added icon publishes the latest paused tooltip");
-        Check(19, add != nullptr && init != nullptr && add->tip != initTip,
+        Check(19, add != nullptr && hadInit && add->tip != initTip,
               "T5 the published tooltip is not the stale initialization text");
 
         tray.Shutdown();
